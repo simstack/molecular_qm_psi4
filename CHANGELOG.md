@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.46.0 (2026-11-28)
+
+### Features
+
+- Split density-fitted CPHF across atom-range VMs
+  ([`1741fdd`](https://github.com/simstack/molecular_qm_psi4/commit/1741fddbd96499d62a4364d28497570af92edb41))
+
+The parent writes per-atom h1ao after make_h1, then solves mo1 and mo_e1 on up to max_vm child VMs
+  while XC and NLC run on the parent.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+
+
 ## v0.45.0 (2026-11-26)
 
 ### Features
