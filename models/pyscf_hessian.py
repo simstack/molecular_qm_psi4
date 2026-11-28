@@ -104,6 +104,23 @@ class PySCFSpanSegmentInput(Model):
 
 
 @simstack_model
+class PySCFCphfSegmentInput(Model):
+    """One atom-range CPHF VM of ``pyscf_span_calculator``.
+
+    ``hessian_task_id`` is a hash of the QMInput. The parent stores one
+    ``h1ao`` per atom before this VM starts. This VM solves ``[atom_start,
+    atom_end)`` and writes ``mo1`` and ``mo_e1`` for those atoms.
+    """
+
+    field_name: str = "PySCFCphfSegmentInput"
+    hessian_task_id: str
+    qm_input: QMInput = Reference()
+    wavefunction: FileStack = Reference()
+    atom_start: int
+    atom_end: int
+
+
+@simstack_model
 class PySCFHessianPartialInput(Model):
     """One cloud chunk of the density-fitted partial Hessian.
 

@@ -258,7 +258,7 @@ def test_separate_vm_kwargs_keeps_the_parent_resource_and_requests_a_vm():
     if child["parameters"].resource != parent.resource:
         raise AssertionError("child resource does not match the parent")
     doc = pyscf_span_calculator.__doc__ or ""
-    if "pyscf_optimization" not in doc or "pyscf_span_segment" not in doc:
+    if "pyscf_optimization" not in doc or "pyscf_span_segment" not in doc or "pyscf_cphf_segment" not in doc:
         raise AssertionError("called nodes are missing from the span calculator docstring")
 
 
@@ -286,3 +286,54 @@ def test_coulomb_slice_files_require_shape_naux_by_3(tmp_path):
     _write_coulomb_slice(tmp_path / "coulomb_slices" / "atom_2", "rhoj1", rho, 4)
     with pytest.raises(ValueError, match="missing"):
         _load_coulomb_pair(tmp_path, 2, 4)
+
+
+def test_cphf_atom_ranges_cover_the_pending_atoms():
+    from molecular_qm_psi4.nodes.pyscf_span_calculator import cphf_atom_ranges
+
+    ranges = cphf_atom_ranges(list(range(56)), 3)
+    if ranges != [(0, 18), (18, 37), (37, 56)]:
+        raise AssertionError(f"56 atoms at max_vm 3 became {ranges}")
+    if cphf_atom_ranges(list(range(2)), 3) != [(0, 1), (1, 2)]:
+        raise AssertionError("two atoms were not one VM each")
+    if cphf_atom_ranges([0, 1, 4, 5], 2) != [(0, 2), (4, 6)]:
+        raise AssertionError("a gap was included in a CPHF range")
+    if cphf_atom_ranges([], 3) != []:
+        raise AssertionError("an empty atom list produced a range")
+    with pytest.raises(ValueError, match="max_vm"):
+        cphf_atom_ranges([0], True)
+    with pytest.raises(ValueError, match="increase"):
+        cphf_atom_ranges([1, 0], 1)
+
+
+def test_cphf_files_require_shapes(tmp_path):
+    import numpy as np
+
+    from molecular_qm_psi4.nodes.pyscf_span_calculator import (
+        _load_cphf_pair,
+        _load_h1ao,
+        _write_cphf_pair,
+        _write_h1ao,
+    )
+
+    nao = 2
+    nocc = 1
+    h1ao = np.arange(12, dtype=float).reshape(3, nao, nao)
+    mo1 = np.arange(6, dtype=float).reshape(3, nao, nocc)
+    mo_e1 = np.arange(3, dtype=float).reshape(3, nocc, nocc)
+    _write_h1ao(tmp_path, 0, h1ao, nao)
+    loaded = _load_h1ao(tmp_path, 0, nao)
+    if loaded.shape != (3, nao, nao) or not np.array_equal(loaded, h1ao):
+        raise AssertionError(f"h1ao was not stored, got {loaded}")
+    _write_cphf_pair(tmp_path, 0, mo1, mo_e1, nao, nocc)
+    loaded_mo1, loaded_mo_e1 = _load_cphf_pair(tmp_path, 0, nao, nocc)
+    if not np.array_equal(loaded_mo1, mo1) or not np.array_equal(loaded_mo_e1, mo_e1):
+        raise AssertionError("CPHF results were not stored")
+    with pytest.raises(ValueError, match="missing"):
+        _load_h1ao(tmp_path, 1, nao)
+    with pytest.raises(ValueError, match="shape"):
+        _load_h1ao(tmp_path, 0, nao + 1)
+    (tmp_path / "cphf_results" / "atom_2").mkdir(parents=True)
+    np.save(tmp_path / "cphf_results" / "atom_2" / "mo1.npy", mo1)
+    with pytest.raises(ValueError, match="missing"):
+        _load_cphf_pair(tmp_path, 2, nao, nocc)

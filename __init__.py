@@ -14,6 +14,7 @@ from molecular_qm_psi4.nodes.pyscf_calculator import (
 )
 from molecular_qm_psi4.nodes.pyscf_reference_calculator import pyscf_reference_calculator
 from molecular_qm_psi4.nodes.pyscf_span_calculator import (
+    pyscf_cphf_segment,
     pyscf_span_calculator,
     pyscf_span_segment,
 )
@@ -41,6 +42,7 @@ from molecular_qm_psi4.models.pyscf_hessian import (
     PySCFHessianMemoryRecord,
     PySCFHessianPartialContribution,
     PySCFHessianPartialInput,
+    PySCFCphfSegmentInput,
     PySCFSpanSegmentInput,
     PySCFHessianPlan,
     PySCFHessianStageInput,
@@ -122,6 +124,7 @@ __all__ = [
     "pyscf_reference_calculator",
     "pyscf_span_calculator",
     "pyscf_span_segment",
+    "pyscf_cphf_segment",
     "recover_pyscf_reference_coordinator",
     "pyscf_optimization",
     "pyscf_thermochemistry",
@@ -140,6 +143,7 @@ __all__ = [
     "PySCFHessianAtomsInput",
     "PySCFHessianAtomContribution",
     "PySCFHessianPartialInput",
+    "PySCFCphfSegmentInput",
     "PySCFSpanSegmentInput",
     "PySCFHessianPartialContribution",
     "PySCFHessianMemoryRecord",

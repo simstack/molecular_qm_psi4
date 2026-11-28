@@ -3,7 +3,8 @@
 Frequencies do not call ``pyscf_hessian_orchestrator`` and do not write the full
 ``df_integrals.h5``. Coulomb slices are stored first. Each aux span is then a
 ``pyscf_span_segment`` VM, and the parent builds AO derivatives while those VMs
-run. Optimization is a separate ``pyscf_optimization`` node.
+run. CPHF then runs as ``pyscf_cphf_segment`` VMs, one atom range each.
+Optimization is a separate ``pyscf_optimization`` node.
 """
 
 import asyncio
@@ -13,7 +14,10 @@ from pathlib import Path
 import h5py
 
 from molecular_qm_models import QMInput
-from molecular_qm_psi4.models.pyscf_hessian import PySCFSpanSegmentInput
+from molecular_qm_psi4.models.pyscf_hessian import (
+    PySCFCphfSegmentInput,
+    PySCFSpanSegmentInput,
+)
 from molecular_qm_psi4.nodes.pyscf_calculator import (
     PySCFOptCycleReporter,
     _TeeStdout,
@@ -180,6 +184,129 @@ def _write_coulomb_pair(row_dir, atom_index, rhoj1, wj1, naux):
     _write_coulomb_slice(directory, "wj1", wj1, naux)
 
 
+def cphf_atom_ranges(atom_indexes, max_vm):
+    """Split increasing atom indexes into ranges for at most ``max_vm`` VMs.
+
+    Each returned pair is ``[start, end)``. A gap in ``atom_indexes`` starts a
+    new range, so a VM is not asked for an atom that has no ``h1ao``.
+    """
+    if isinstance(max_vm, bool) or not isinstance(max_vm, int) or max_vm < 1:
+        raise ValueError(f"max_vm must be a positive int, got {max_vm!r}")
+    if atom_indexes is None:
+        raise ValueError("atom indexes are required")
+    try:
+        values = [value for value in atom_indexes]
+    except TypeError as exc:
+        raise ValueError(
+            f"atom indexes must be a sequence of ints, got {atom_indexes!r}"
+        ) from exc
+    indexes = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"atom index must be an int, got {value!r}")
+        indexes.append(int(value))
+    if not indexes:
+        return []
+    for previous, current in zip(indexes, indexes[1:]):
+        if current <= previous:
+            raise ValueError(f"atom indexes must increase, got {indexes}")
+    groups = max_vm if max_vm < len(indexes) else len(indexes)
+    ranges = []
+    start_pos = 0
+    for group in range(groups):
+        end_pos = len(indexes) * (group + 1) // groups
+        chunk = indexes[start_pos:end_pos]
+        run_start = chunk[0]
+        previous = chunk[0]
+        for atom in chunk[1:]:
+            if atom != previous + 1:
+                ranges.append((run_start, previous + 1))
+                run_start = atom
+            previous = atom
+        ranges.append((run_start, previous + 1))
+        start_pos = end_pos
+    return ranges
+
+
+def _cphf_input_directory(row_dir, atom_index):
+    return Path(row_dir) / "cphf_inputs" / f"atom_{int(atom_index)}"
+
+
+def _cphf_result_directory(row_dir, atom_index):
+    return Path(row_dir) / "cphf_results" / f"atom_{int(atom_index)}"
+
+
+def _read_cphf_array(path, expected, label):
+    import numpy as np
+
+    if not Path(path).is_file():
+        raise ValueError(f"CPHF array {label} is missing: {path}")
+    array = np.load(path)
+    shape = tuple(int(dim) for dim in array.shape)
+    if shape != tuple(expected):
+        raise ValueError(
+            f"CPHF array {label} has shape {array.shape}, expected {tuple(expected)}"
+        )
+    return np.asarray(array, dtype=float)
+
+
+def _write_cphf_array(directory, name, array, expected):
+    import numpy as np
+
+    values = np.asarray(array, dtype=float)
+    shape = tuple(int(dim) for dim in values.shape)
+    if shape != tuple(expected):
+        raise ValueError(
+            f"CPHF array {name} has shape {values.shape}, expected {tuple(expected)}"
+        )
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.npy"
+    np.save(path, values)
+    _read_cphf_array(path, expected, name)
+
+
+def _write_h1ao(row_dir, atom_index, h1ao, nao):
+    _write_cphf_array(
+        _cphf_input_directory(row_dir, atom_index),
+        "h1ao",
+        h1ao,
+        (3, int(nao), int(nao)),
+    )
+
+
+def _load_h1ao(row_dir, atom_index, nao):
+    return _read_cphf_array(
+        _cphf_input_directory(row_dir, atom_index) / "h1ao.npy",
+        (3, int(nao), int(nao)),
+        f"atom {atom_index} h1ao",
+    )
+
+
+def _load_cphf_pair(row_dir, atom_index, nao, nocc):
+    directory = _cphf_result_directory(row_dir, atom_index)
+    mo1_path = directory / "mo1.npy"
+    mo_e1_path = directory / "mo_e1.npy"
+    if mo1_path.is_file() != mo_e1_path.is_file():
+        raise ValueError(
+            f"CPHF result for atom {atom_index} is missing mo1 or mo_e1"
+        )
+    if not mo1_path.is_file():
+        raise ValueError(f"CPHF result for atom {atom_index} is missing: {directory}")
+    mo1 = _read_cphf_array(
+        mo1_path, (3, int(nao), int(nocc)), f"atom {atom_index} mo1"
+    )
+    mo_e1 = _read_cphf_array(
+        mo_e1_path, (3, int(nocc), int(nocc)), f"atom {atom_index} mo_e1"
+    )
+    return mo1, mo_e1
+
+
+def _write_cphf_pair(row_dir, atom_index, mo1, mo_e1, nao, nocc):
+    directory = _cphf_result_directory(row_dir, atom_index)
+    _write_cphf_array(directory, "mo1", mo1, (3, int(nao), int(nocc)))
+    _write_cphf_array(directory, "mo_e1", mo_e1, (3, int(nocc), int(nocc)))
+
+
 async def _prepare_coulomb_slices(mf, mol, prepared, node_runner):
     """Write per-atom rhoj1 and wj1 before any span VM starts."""
     row_dir = prepared["row_dir"]
@@ -294,10 +421,11 @@ async def _span_hessian(mf, mol, qm_input, budget_mb, node_runner):
 
 
 async def _store_span_atoms(mf, mol, prepared, node_runner):
-    """Store AO-derivative and CPHF contributions while the span VMs run.
+    """Write ``h1ao`` for atoms that still need CPHF.
 
-    ``rhoj1`` and ``wj1`` are read from the Coulomb slices written before the
-    VMs started.
+    Stored atom contributions are kept. ``rhoj1`` and ``wj1`` stay in the
+    Coulomb slices written before the span VMs started. CPHF itself runs on
+    ``pyscf_cphf_segment`` VMs after this returns.
     """
     from molecular_qm_psi4.util.pyscf_hessian_h1 import make_df_rks_h1
 
@@ -307,6 +435,7 @@ async def _store_span_atoms(mf, mol, prepared, node_runner):
     n_atoms = prepared["n_atoms"]
     budget_mb = prepared["budget_mb"]
     naux = int(prepared["auxmol"].nao)
+    nao = int(mol.nao)
     atoms = [None] * n_atoms
     for atom_index in range(n_atoms):
         record = await find_hessian_atom_contribution(hessian_task_id, atom_index)
@@ -326,51 +455,66 @@ async def _store_span_atoms(mf, mol, prepared, node_runner):
         node_runner.info(f"Hessian contribution for atom {atom_index} is already stored")
     pending = [index for index, item in enumerate(atoms) if item is None]
     if pending:
-        node_runner.info(f"Building AO derivatives for atoms {pending}")
-        h1ao = make_df_rks_h1(
-            hessian,
-            mf.mo_coeff,
-            mf.mo_occ,
-            pending,
-            budget_mb,
-            log=node_runner.info,
-        )
-        mo1s, mo_e1s = solve_df_rks_cphf(
-            hessian,
-            mf.mo_energy,
-            mf.mo_coeff,
-            mf.mo_occ,
-            h1ao,
-            pending,
-            budget_mb,
-            log=node_runner.info,
-        )
-        nao = int(mol.nao)
-        nocc = int((mf.mo_occ > 0).sum())
+        need_h1 = []
         for atom_index in pending:
-            if mo1s[atom_index] is None or mo_e1s[atom_index] is None:
-                raise ValueError(f"CPHF response for atom {atom_index} was not produced")
-            if h1ao[atom_index] is None:
-                raise ValueError(f"make_h1 did not return atom {atom_index}")
-            rhoj1, wj1 = _load_coulomb_pair(row_dir, atom_index, naux)
-            arrays = {
-                "mo1": mo1s[atom_index],
-                "mo_e1": mo_e1s[atom_index],
-                "h1ao": h1ao[atom_index],
-                "rhoj1": rhoj1,
-                "wj1": wj1,
-            }
-            await store_hessian_contribution(
-                hessian_task_id,
-                atom_index,
-                n_atoms,
-                nao,
-                nocc,
-                naux,
-                arrays,
-                row_dir,
+            path = _cphf_input_directory(row_dir, atom_index) / "h1ao.npy"
+            if path.is_file():
+                _load_h1ao(row_dir, atom_index, nao)
+                continue
+            need_h1.append(atom_index)
+        if need_h1:
+            node_runner.info(f"Building AO derivatives for atoms {need_h1}")
+            h1ao = make_df_rks_h1(
+                hessian,
+                mf.mo_coeff,
+                mf.mo_occ,
+                need_h1,
+                budget_mb,
+                log=node_runner.info,
             )
-            atoms[atom_index] = arrays
+            for atom_index in need_h1:
+                if h1ao[atom_index] is None:
+                    raise ValueError(f"make_h1 did not return atom {atom_index}")
+                _write_h1ao(row_dir, atom_index, h1ao[atom_index], nao)
+    prepared["atom_records"] = atoms
+    prepared["cphf_pending"] = pending
+    if not pending:
+        prepared["atoms"] = atoms
+
+
+async def _finish_cphf_contributions(mf, mol, prepared, node_runner):
+    """Store atom contributions from the CPHF VM files."""
+    hessian_task_id = prepared["hessian_task_id"]
+    row_dir = prepared["row_dir"]
+    n_atoms = prepared["n_atoms"]
+    naux = int(prepared["auxmol"].nao)
+    nao = int(mol.nao)
+    nocc = int((mf.mo_occ > 0).sum())
+    atoms = prepared["atom_records"]
+    pending = prepared["cphf_pending"]
+    for atom_index in pending:
+        mo1, mo_e1 = _load_cphf_pair(row_dir, atom_index, nao, nocc)
+        h1ao = _load_h1ao(row_dir, atom_index, nao)
+        rhoj1, wj1 = _load_coulomb_pair(row_dir, atom_index, naux)
+        arrays = {
+            "mo1": mo1,
+            "mo_e1": mo_e1,
+            "h1ao": h1ao,
+            "rhoj1": rhoj1,
+            "wj1": wj1,
+        }
+        await store_hessian_contribution(
+            hessian_task_id,
+            atom_index,
+            n_atoms,
+            nao,
+            nocc,
+            naux,
+            arrays,
+            row_dir,
+        )
+        atoms[atom_index] = arrays
+        node_runner.info(f"Stored CPHF contribution for atom {atom_index}")
     if any(item is None for item in atoms):
         raise ValueError("a Hessian atom contribution is missing")
     prepared["atoms"] = atoms
@@ -682,15 +826,110 @@ async def pyscf_span_segment(opts: PySCFSpanSegmentInput, **kwargs) -> SimstackR
 
 
 @node
+async def pyscf_cphf_segment(opts: PySCFCphfSegmentInput, **kwargs) -> SimstackResult:
+    """
+    CPHF for one atom range of the analytical Hessian, on its own VM.
+
+    The parent stores ``h1ao`` for atoms ``[atom_start, atom_end)`` before this
+    VM starts. This VM rebuilds the equilibrium density fitting from the
+    wavefunction and writes ``mo1`` and ``mo_e1``. It does not recompute
+    ``h1ao`` or the Coulomb slices.
+    """
+    node_runner = kwargs.get("node_runner")
+    if node_runner is None:
+        raise ValueError("node_runner is required")
+    if opts is None or opts.qm_input is None or opts.wavefunction is None:
+        raise ValueError("qm_input and wavefunction are required")
+    try:
+        budget_mb, num_threads, resource_log = pyscf_resources_from_slurm(kwargs)
+    except ValueError as exc:
+        return node_runner.fail(str(exc))
+    node_runner.info(resource_log)
+    atom_start = opts.atom_start
+    atom_end = opts.atom_end
+    if isinstance(atom_start, bool) or not isinstance(atom_start, int):
+        return node_runner.fail(f"atom_start must be an int, got {atom_start!r}")
+    if isinstance(atom_end, bool) or not isinstance(atom_end, int):
+        return node_runner.fail(f"atom_end must be an int, got {atom_end!r}")
+    atom_start = int(atom_start)
+    atom_end = int(atom_end)
+    if atom_end <= atom_start:
+        return node_runner.fail(f"atom range {atom_start}:{atom_end} is empty")
+    try:
+        payload = _load_payload(Path(opts.wavefunction.get(local_dir=Path("."))))
+        if not isinstance(payload, dict):
+            raise ValueError("wavefunction payload must be a dict")
+        mol = molecule_from_payload(opts.qm_input, payload)
+        n_atoms = int(mol.natm)
+        if atom_start < 0 or atom_end > n_atoms:
+            raise ValueError(
+                f"atom range {atom_start}:{atom_end} is outside 0..{n_atoms}"
+            )
+        mf = equilibrium_mean_field(
+            opts.qm_input, mol, payload, node_runner, budget_mb, num_threads
+        )
+        hessian = require_df_rks_hessian(mf)
+        hessian.max_memory = float(budget_mb)
+        nao = int(mol.nao)
+        nocc = int((mf.mo_occ > 0).sum())
+        row_dir = hessian_contribution_directory(opts.hessian_task_id)
+        h1ao = [None] * n_atoms
+        needed = []
+        for atom_index in range(atom_start, atom_end):
+            h1ao[atom_index] = _load_h1ao(row_dir, atom_index, nao)
+            directory = _cphf_result_directory(row_dir, atom_index)
+            mo1_path = directory / "mo1.npy"
+            mo_e1_path = directory / "mo_e1.npy"
+            if mo1_path.is_file() != mo_e1_path.is_file():
+                raise ValueError(
+                    f"CPHF result for atom {atom_index} is missing mo1 or mo_e1"
+                )
+            if mo1_path.is_file():
+                _load_cphf_pair(row_dir, atom_index, nao, nocc)
+                node_runner.info(f"CPHF result for atom {atom_index} is already stored")
+                continue
+            needed.append(atom_index)
+        if not needed:
+            node_runner.info(f"CPHF atoms {atom_start}:{atom_end} are already stored")
+            return node_runner.succeed()
+        node_runner.info(f"Solving CPHF for atoms {needed}")
+        mo1s, mo_e1s = solve_df_rks_cphf(
+            hessian,
+            mf.mo_energy,
+            mf.mo_coeff,
+            mf.mo_occ,
+            h1ao,
+            needed,
+            budget_mb,
+            log=node_runner.info,
+        )
+        for atom_index in needed:
+            if mo1s[atom_index] is None or mo_e1s[atom_index] is None:
+                raise ValueError(f"CPHF response for atom {atom_index} was not produced")
+            _write_cphf_pair(
+                row_dir,
+                atom_index,
+                mo1s[atom_index],
+                mo_e1s[atom_index],
+                nao,
+                nocc,
+            )
+        return node_runner.succeed()
+    except Exception as exc:
+        return node_runner.fail(_report_pyscf_failure(node_runner, exc))
+
+
+@node
 async def pyscf_span_calculator(qm_input: QMInput, **kwargs) -> SimstackResult:
     """
     PySCF node that evaluates an analytical Hessian one aux span per child VM.
 
     A frequency job stores Coulomb slices, then starts ``pyscf_span_segment``
     for each aux span. Those children run on their own VMs, up to ``max_vm``
-    at a time. While they run, this node builds AO derivatives, the CPHF
-    response, and the XC and NLC partials. Optimization calls
-    ``pyscf_optimization`` on its own VM. This node does not call
+    at a time. While they run, this node builds AO derivatives. CPHF then
+    runs as ``pyscf_cphf_segment`` VMs, up to ``max_vm`` at a time, and this
+    node stores the XC and NLC partials while those VMs run. Optimization
+    calls ``pyscf_optimization`` on its own VM. This node does not call
     ``pyscf_hessian_orchestrator`` and does not write ``df_integrals.h5``.
     Imaginary frequencies below -50 cm^-1 fail the node.
 
@@ -715,6 +954,7 @@ async def pyscf_span_calculator(qm_input: QMInput, **kwargs) -> SimstackResult:
     Called Nodes:
         pyscf_optimization
         pyscf_span_segment
+        pyscf_cphf_segment
     """
     node_runner = kwargs.get("node_runner")
     if node_runner is None:
@@ -887,6 +1127,55 @@ async def pyscf_span_calculator(qm_input: QMInput, **kwargs) -> SimstackResult:
                         if segment_error:
                             raise ValueError(segment_error)
 
+                async def run_cphf_and_xc():
+                    await _store_span_atoms(mf, mol, prepared, node_runner)
+                    pending_atoms = prepared["cphf_pending"]
+                    ranges = cphf_atom_ranges(pending_atoms, wave_width) if pending_atoms else []
+                    cphf_queue = asyncio.Queue()
+                    for atom_start, atom_end in ranges:
+                        cphf_queue.put_nowait((atom_start, atom_end))
+
+                    async def run_cphf_vm():
+                        while True:
+                            try:
+                                atom_start, atom_end = cphf_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                return
+                            parent_name = kwargs.get("custom_name") or ""
+                            segment_name = f"cphf-{atom_start}-{atom_end}"
+                            if parent_name:
+                                segment_name = f"{parent_name}-{segment_name}"
+                            node_runner.info(
+                                f"Calling pyscf_cphf_segment atoms {atom_start}:{atom_end}"
+                            )
+                            segment_result = await pyscf_cphf_segment(
+                                PySCFCphfSegmentInput(
+                                    hessian_task_id=prepared["hessian_task_id"],
+                                    qm_input=qm_input,
+                                    wavefunction=wavefunction_fs,
+                                    atom_start=atom_start,
+                                    atom_end=atom_end,
+                                ),
+                                **separate_vm_kwargs(kwargs, segment_name),
+                            )
+                            segment_error = getattr(segment_result, "error_message", None)
+                            if segment_error:
+                                raise ValueError(segment_error)
+
+                    if ranges:
+                        n_cphf = wave_width if wave_width < len(ranges) else len(ranges)
+                        node_runner.info(
+                            f"Starting {len(ranges)} CPHF VMs, {n_cphf} at a time, "
+                            "while XC and NLC continue"
+                        )
+                        async with asyncio.TaskGroup() as cphf_group:
+                            for _worker in range(n_cphf):
+                                cphf_group.create_task(run_cphf_vm())
+                            await _store_span_xc_nlc(mf, prepared, node_runner)
+                    else:
+                        await _store_span_xc_nlc(mf, prepared, node_runner)
+                    await _finish_cphf_contributions(mf, mol, prepared, node_runner)
+
                 if pending_spans:
                     n_workers = wave_width if wave_width < len(pending_spans) else len(pending_spans)
                     node_runner.info(
@@ -896,11 +1185,9 @@ async def pyscf_span_calculator(qm_input: QMInput, **kwargs) -> SimstackResult:
                     async with asyncio.TaskGroup() as tg:
                         for _worker in range(n_workers):
                             tg.create_task(run_segment_vm())
-                        await _store_span_atoms(mf, mol, prepared, node_runner)
-                        await _store_span_xc_nlc(mf, prepared, node_runner)
+                        await run_cphf_and_xc()
                 else:
-                    await _store_span_atoms(mf, mol, prepared, node_runner)
-                    await _store_span_xc_nlc(mf, prepared, node_runner)
+                    await run_cphf_and_xc()
                 hessian, freq_info = await _assemble_span_hessian(
                     mf, mol, prepared, node_runner
                 )
