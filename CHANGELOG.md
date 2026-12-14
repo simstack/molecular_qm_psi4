@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.47.0 (2026-12-14)
+
+### Features
+
+- Run span benchmark method comparisons in parallel
+  ([`5fb2f4d`](https://github.com/simstack/molecular_qm_psi4/commit/5fb2f4d3cc7479ee824cfb85d4fb3f935cf19058))
+
+Method rows are independent, so the compare_span_conformers calls start together and finished rows
+  stay on the table when one fails.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+
+
 ## v0.46.0 (2026-11-28)
 
 ### Features
