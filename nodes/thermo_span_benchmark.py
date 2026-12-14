@@ -107,9 +107,11 @@ async def thermo_span_benchmark(
     ``multistep_optimizer`` calls ``pyscf_optimization`` for each DFT step.
     DFTB pre-optimization, when enabled, stays ``dftb_calculator``. The two conformers are
     pre-optimized at the same time. If either pre-optimization fails, the node
-    fails and the method comparisons are not started. Each
-    ``compare_span_conformers`` call uses ``pyscf_span_calculator`` and starts from
-    the optimizer geometries, so method rows are independent. ``methods`` is
+    fails and the method comparisons are not started. Each method in
+    ``methods`` is one ``compare_span_conformers`` call. Those calls run at
+    the same time. Each one uses ``pyscf_span_calculator`` and starts from
+    the optimizer geometries. The node fails if any method fails, and the
+    table still contains the methods that finished. ``methods`` is
     one list of basis-set and functional pairs. Each pair also carries SCF
     accuracy, DFT grid, and optimization accuracy. Those values are copied onto
     that step's ``QMInput``. Geometry optimization uses 300 iterations.
@@ -286,6 +288,7 @@ async def thermo_span_benchmark(
     table.add_column("DE_thermo", "number")
     table.add_column("DS", "number")
 
+    prepared = []
     for index, step in enumerate(methods, start=1):
         if step is None:
             raise ValueError(f"methods entry {index} is not set")
@@ -307,13 +310,6 @@ async def thermo_span_benchmark(
         basis_name = step.basis_set.basis_set.value
         functional_name = step.functional.functional.value
         dispersion_name = dispersion.value.value
-        node_runner.info(
-            f"compare_span_conformers basis={basis_name} functional={functional_name} "
-            f"dispersion_correction={dispersion_name} "
-            f"scf_accuracy={step.scf_accuracy.value} dft_grid={step.dft_grid.value} "
-            f"optimization_accuracy={step.optimization_accuracy.value} "
-            f"max_optimization_iterations={_MAX_OPTIMIZATION_ITERATIONS} engine=pyscf_span"
-        )
         current_input = QMInput.from_model(qm_input)
         current_input.molecule = mol1
         current_input.basis_set = step.basis_set
@@ -326,67 +322,100 @@ async def thermo_span_benchmark(
         current_input.frequencies = True
         current_input.field_name = "QMInput"
         current_input = await _persist_qm_input(current_input, node_runner)
-        arg = CompareConformersModel(
-            qm_input=current_input,
-            molecule=mol2,
-            engine=QMEngine.PYSCF,
+        prepared.append(
+            (
+                basis_name,
+                functional_name,
+                dispersion_name,
+                CompareConformersModel(
+                    qm_input=current_input,
+                    molecule=mol2,
+                    engine=QMEngine.PYSCF,
+                ),
+            )
         )
-        kwargs["custom_name"] = (
+
+    async def run_method(basis_name, functional_name, dispersion_name, arg):
+        label = (
+            f"basis {basis_name}, functional {functional_name}, "
+            f"dispersion {dispersion_name}"
+        )
+        child_kwargs = dict(kwargs)
+        child_kwargs["custom_name"] = (
             f"pyscf-span-{basis_name}-{functional_name}-{dispersion_name}"
         )
-        calc_result = await compare_span_conformers(arg, **kwargs)
+        node_runner.info(
+            f"compare_span_conformers {label} "
+            f"scf_accuracy={arg.qm_input.scf_accuracy.value} "
+            f"dft_grid={arg.qm_input.grid_type.value} "
+            f"optimization_accuracy={arg.qm_input.optimization_accuracy.value} "
+            f"max_optimization_iterations={_MAX_OPTIMIZATION_ITERATIONS} engine=pyscf_span"
+        )
+        try:
+            calc_result = await compare_span_conformers(arg, **child_kwargs)
+        except Exception as exc:
+            return f"compare_span_conformers failed for {label}: {exc}"
         if isinstance(calc_result, CompareConformersResult):
             compare_result = calc_result
         elif isinstance(calc_result, SimstackResult):
             if calc_result.status != TaskStatus.COMPLETED:
-                return node_runner.fail(
+                return (
                     calc_result.error_message
-                    or (
-                        f"compare_span_conformers failed for basis {basis_name}, "
-                        f"functional {functional_name}, "
-                        f"dispersion {dispersion_name}"
-                    )
+                    or f"compare_span_conformers failed for {label}"
                 )
             compare_result = getattr(calc_result, "result", None)
         else:
             compare_result = getattr(calc_result, "result", None)
         if compare_result is None:
-            return node_runner.fail(
-                f"compare_span_conformers returned no result for basis {basis_name}, "
-                f"functional {functional_name}, dispersion {dispersion_name}"
-            )
+            return f"compare_span_conformers returned no result for {label}"
         if compare_result.final_molecule1 is None:
-            return node_runner.fail(
-                f"compare_span_conformers returned no final_molecule1 for basis {basis_name}, "
-                f"functional {functional_name}, dispersion {dispersion_name}"
-            )
+            return f"compare_span_conformers returned no final_molecule1 for {label}"
         if compare_result.final_molecule2 is None:
-            return node_runner.fail(
-                f"compare_span_conformers returned no final_molecule2 for basis {basis_name}, "
-                f"functional {functional_name}, dispersion {dispersion_name}"
-            )
+            return f"compare_span_conformers returned no final_molecule2 for {label}"
         row_molecule = compare_result.molecule_for_table() or mol1
-        table.add_row(
-            {
-                "name": pair_name,
-                "smiles": row_molecule.smiles if row_molecule is not None else None,
-                "formula": row_molecule.formula if row_molecule is not None else None,
-                "engine": QMEngine.PYSCF.value,
-                "basis_set": basis_name,
-                "functional": functional_name,
-                "dispersion_correction": dispersion_name,
-                "DDG": compare_result.delta_delta_g,
-                "DDZ": compare_result.delta_delta_zpe_tot,
-                "DDH": compare_result.delta_h,
-                "G_minus_elec_1": compare_result.g_minus_elec_1,
-                "G_minus_elec_2": compare_result.g_minus_elec_2,
-                "DDG_minus_elec": compare_result.delta_g_minus_elec,
-                "DE_scf": compare_result.delta_e_scf,
-                "DE_thermo": compare_result.delta_e_thermo,
-                "DS": compare_result.delta_s,
-            }
-        )
+        return {
+            "name": pair_name,
+            "smiles": row_molecule.smiles if row_molecule is not None else None,
+            "formula": row_molecule.formula if row_molecule is not None else None,
+            "engine": QMEngine.PYSCF.value,
+            "basis_set": basis_name,
+            "functional": functional_name,
+            "dispersion_correction": dispersion_name,
+            "DDG": compare_result.delta_delta_g,
+            "DDZ": compare_result.delta_delta_zpe_tot,
+            "DDH": compare_result.delta_h,
+            "G_minus_elec_1": compare_result.g_minus_elec_1,
+            "G_minus_elec_2": compare_result.g_minus_elec_2,
+            "DDG_minus_elec": compare_result.delta_g_minus_elec,
+            "DE_scf": compare_result.delta_e_scf,
+            "DE_thermo": compare_result.delta_e_thermo,
+            "DS": compare_result.delta_s,
+        }
+
+    method_outcomes = await asyncio.gather(
+        *(run_method(*item) for item in prepared),
+        return_exceptions=True,
+    )
+    method_errors = []
+    for index, outcome in enumerate(method_outcomes, start=1):
+        if isinstance(outcome, Exception):
+            method_errors.append(
+                f"compare_span_conformers failed for method {index}: {outcome}"
+            )
+            continue
+        if isinstance(outcome, str):
+            method_errors.append(outcome)
+            continue
+        if not isinstance(outcome, dict):
+            method_errors.append(
+                f"compare_span_conformers failed for method {index}: unexpected result "
+                f"{type(outcome).__name__}"
+            )
+            continue
+        table.add_row(outcome)
 
     node_runner.table = table
     node_runner.info(f"Built thermo-span-benchmark table with {len(table.row)} row(s)")
+    if method_errors:
+        return node_runner.fail("; ".join(method_errors))
     return node_runner.succeed()
