@@ -2,6 +2,18 @@
 
 <!-- version list -->
 
+## v0.47.1 (2026-12-19)
+
+### Bug Fixes
+
+- Declare SimstackResult outputs for span segment nodes
+  ([`7764be1`](https://github.com/simstack/molecular_qm_psi4/commit/7764be1b4aa7a4d174dc590e9cb4bdd65d211205))
+
+Node table warned that pyscf_span_segment and pyscf_cphf_segment did not define their results.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+
+
 ## v0.47.0 (2026-12-14)
 
 ### Features
