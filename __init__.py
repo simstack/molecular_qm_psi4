@@ -55,6 +55,9 @@ from molecular_qm_psi4.nodes.multistep_optimizer import (
     PreOptimizerInput,
     multistep_optimizer,
 )
+from molecular_qm_psi4.nodes.multistep_optimizer_reference import (
+    multistep_optimizer_reference,
+)
 from molecular_qm_psi4.nodes.compare_conformers import (
     BasisSetList,
     CompareConformersModel,
@@ -80,6 +83,9 @@ from molecular_qm_psi4.nodes.thermo_span_benchmark import thermo_span_benchmark
 from molecular_qm_psi4.nodes.thermo_reference_benchmark2 import (
     compare_conformers_reference,
     thermo_reference_benchmark2,
+)
+from molecular_qm_psi4.nodes.thermo_benchmark_reference import (
+    thermo_benchmark_reference,
 )
 from molecular_qm_psi4.nodes.thermo_benchmark_dataset import thermo_benchmark_dataset
 from molecular_qm_psi4.nodes.temperature_analysis import temperature_analysis
@@ -154,6 +160,7 @@ __all__ = [
     "OptimizationStepInput",
     "PreOptimizerInput",
     "multistep_optimizer",
+    "multistep_optimizer_reference",
     "CompareConformersModel",
     "CompareConformersResult",
     "CompareConformersResultList",
@@ -166,6 +173,7 @@ __all__ = [
     "thermo_benchmark",
     "compare_conformers_reference",
     "thermo_reference_benchmark2",
+    "thermo_benchmark_reference",
     "ThermoBenchmark2MethodList",
     "ThermoBenchmark2Step",
     "thermo_benchmark2",
