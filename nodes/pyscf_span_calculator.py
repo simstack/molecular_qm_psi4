@@ -14,6 +14,7 @@ from pathlib import Path
 import h5py
 
 from molecular_qm_models import QMInput
+from molecular_qm_psi4.models.int_list import IntList
 from molecular_qm_psi4.models.pyscf_hessian import (
     PySCFCphfSegmentInput,
     PySCFSpanSegmentInput,
@@ -692,6 +693,10 @@ async def pyscf_span_segment(opts: PySCFSpanSegmentInput, **kwargs) -> SimstackR
     This VM streams ``int3c2e_ip1`` for shells ``[shell_start, shell_end)``
     from the Coulomb slices the parent stored first. It does not wait for AO
     derivatives or CPHF. The solved span file is deleted before the VM exits.
+
+    SimstackResult:
+        record (PySCFHessianPartialContribution): Last aux partial block written
+            in this call. A span that is already stored leaves this unset.
     """
     node_runner = kwargs.get("node_runner")
     if node_runner is None:
@@ -807,7 +812,7 @@ async def pyscf_span_segment(opts: PySCFSpanSegmentInput, **kwargs) -> SimstackR
                     response_arrays["wk_ip2"] = wk_ip2
                 if wk_ip2_lr is not None:
                     response_arrays["wk_ip2_lr"] = wk_ip2_lr
-                await store_partial_contribution(
+                node_runner.record = await store_partial_contribution(
                     opts.hessian_task_id,
                     "aux",
                     block_start,
@@ -834,6 +839,10 @@ async def pyscf_cphf_segment(opts: PySCFCphfSegmentInput, **kwargs) -> SimstackR
     VM starts. This VM rebuilds the equilibrium density fitting from the
     wavefunction and writes ``mo1`` and ``mo_e1``. It does not recompute
     ``h1ao`` or the Coulomb slices.
+
+    SimstackResult:
+        solved_atoms (IntList): Atom indexes whose ``mo1`` and ``mo_e1`` this
+            call wrote.
     """
     node_runner = kwargs.get("node_runner")
     if node_runner is None:
@@ -891,6 +900,7 @@ async def pyscf_cphf_segment(opts: PySCFCphfSegmentInput, **kwargs) -> SimstackR
             needed.append(atom_index)
         if not needed:
             node_runner.info(f"CPHF atoms {atom_start}:{atom_end} are already stored")
+            node_runner.solved_atoms = IntList(elements=[])
             return node_runner.succeed()
         node_runner.info(f"Solving CPHF for atoms {needed}")
         mo1s, mo_e1s = solve_df_rks_cphf(
@@ -914,6 +924,7 @@ async def pyscf_cphf_segment(opts: PySCFCphfSegmentInput, **kwargs) -> SimstackR
                 nao,
                 nocc,
             )
+        node_runner.solved_atoms = IntList(elements=list(needed))
         return node_runner.succeed()
     except Exception as exc:
         return node_runner.fail(_report_pyscf_failure(node_runner, exc))

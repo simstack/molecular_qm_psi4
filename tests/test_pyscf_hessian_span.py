@@ -1,6 +1,9 @@
+import inspect
+
 import pytest
 
 from simstack.core.context import context
+from simstack.util.docstring_parser import DocstringParser
 
 
 class _Config:
@@ -260,6 +263,20 @@ def test_separate_vm_kwargs_keeps_the_parent_resource_and_requests_a_vm():
     doc = pyscf_span_calculator.__doc__ or ""
     if "pyscf_optimization" not in doc or "pyscf_span_segment" not in doc or "pyscf_cphf_segment" not in doc:
         raise AssertionError("called nodes are missing from the span calculator docstring")
+
+
+def test_span_segment_nodes_document_simstack_results():
+    from molecular_qm_psi4.nodes.pyscf_span_calculator import (
+        pyscf_cphf_segment,
+        pyscf_span_segment,
+    )
+
+    span = DocstringParser(inspect.unwrap(pyscf_span_segment).__doc__).simstack_results()
+    if span is None or span["record"]["type"] != "PySCFHessianPartialContribution":
+        raise AssertionError(f"span segment results were {span}")
+    cphf = DocstringParser(inspect.unwrap(pyscf_cphf_segment).__doc__).simstack_results()
+    if cphf is None or cphf["solved_atoms"]["type"] != "IntList":
+        raise AssertionError(f"cphf segment results were {cphf}")
 
 
 def test_coulomb_slice_files_require_shape_naux_by_3(tmp_path):
