@@ -2,6 +2,16 @@
 
 <!-- version list -->
 
+## v0.48.0 (2026-12-20)
+
+### Features
+
+- Host thermo_benchmark_reference in the Psi4 package
+  ([`831a89f`](https://github.com/simstack/molecular_qm_psi4/commit/831a89fe7381597b5e018bc09cdc088e4871d573))
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+
+
 ## v0.47.1 (2026-12-19)
 
 ### Bug Fixes
